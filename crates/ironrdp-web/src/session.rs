@@ -28,6 +28,7 @@ use ironrdp::pdu::rdp::capability_sets::{BitmapCodecs, client_codecs_capabilitie
 use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp::rdpdr::Rdpdr;
 use ironrdp::rdpdr::pdu::efs::{DEFAULT_PRINTER_DRIVER_NAME, MICROSOFT_PRINT_TO_PDF_DRIVER_NAME};
+use ironrdp::rdpei::RdpeiClient;
 use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{
@@ -64,6 +65,10 @@ use crate::error::IronError;
 use crate::image::extract_partial_image;
 use crate::input::InputTransaction;
 use crate::network_client::WasmNetworkClient;
+use crate::phone::js::JsPhoneSink;
+use crate::phone::{
+    PhoneChannelClient, PhoneShared, TouchInput, WebPhone, admit_send, admit_touch, encode_phone_message,
+};
 use crate::printer::{JsPrinterStreamCallbacks, WasmPrinter, WasmPrinterBackend, wasm_printer_pair};
 use crate::rail::js::JsRailSink;
 use crate::rail::{DamageBatch, RailOp, RailShared, RemoteAppConfig, WebRail, admit_op};
@@ -120,6 +125,10 @@ struct SessionBuilderInner {
     rail_window_callback: Option<js_sys::Function>,
     rail_state_callback: Option<js_sys::Function>,
     graphics_region_callback: Option<js_sys::Function>,
+
+    // Phone (RDPEI touch + AKTPHONE): set through extension(), off unless `phone` is true.
+    phone: bool,
+    phone_message_callback: Option<js_sys::Function>,
 }
 
 impl Default for SessionBuilderInner {
@@ -170,6 +179,9 @@ impl Default for SessionBuilderInner {
             rail_window_callback: None,
             rail_state_callback: None,
             graphics_region_callback: None,
+
+            phone: false,
+            phone_message_callback: None,
         }
     }
 }
@@ -382,6 +394,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             |graphics_region_callback: JsValue| {
                 self.0.borrow_mut().graphics_region_callback = graphics_region_callback.dyn_into::<js_sys::Function>().ok();
             };
+            |phone: bool| { self.0.borrow_mut().phone = phone };
+            |phone_message_callback: JsValue| {
+                self.0.borrow_mut().phone_message_callback = phone_message_callback.dyn_into::<js_sys::Function>().ok();
+            };
         }
 
         self.clone()
@@ -481,6 +497,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                 inner.rail_state_callback.clone(),
                 inner.graphics_region_callback.clone(),
             )
+        };
+        let (phone, phone_message_callback) = {
+            let inner = self.0.borrow();
+            (inner.phone, inner.phone_message_callback.clone())
         };
 
         info!("Connect to RDP host");
@@ -588,6 +608,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             computer_name: client_name.clone(),
             use_display_control,
             rail_client,
+            phone,
         })
         .await?;
 
@@ -611,6 +632,16 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             shared,
         });
 
+        let phone_shared = phone.then(|| Rc::new(RefCell::new(PhoneShared::default())));
+        let web_phone = phone_shared.clone().map(|shared| {
+            WebPhone::new(
+                JsPhoneSink {
+                    callback: phone_message_callback,
+                },
+                shared,
+            )
+        });
+
         Ok(Session {
             desktop_size: connection_result.desktop_size,
             input_database: RefCell::new(ironrdp::input::Database::new()),
@@ -631,6 +662,8 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             rail: RefCell::new(rail),
             rail_shared,
             graphics_region_callback,
+            phone: RefCell::new(web_phone),
+            phone_shared,
         })
     }
 }
@@ -653,6 +686,10 @@ pub(crate) enum RdpInputEvent {
     },
     /// A RemoteApp operation from `invoke_extension`.
     Rail(RailOp),
+    /// A touch frame from `invoke_extension`, sent over RDPEI.
+    Touch(ironrdp::rdpei::pdu::TouchEventPdu),
+    /// An `AKTPHONE` message from `invoke_extension`.
+    Phone(Vec<u8>),
     TerminateSession,
 }
 
@@ -690,6 +727,10 @@ pub(crate) struct Session {
     rail: RefCell<Option<RailParts>>,
     rail_shared: Option<Rc<RefCell<RailShared>>>,
     graphics_region_callback: Option<js_sys::Function>,
+
+    // Phone: `phone` is consumed when `run` is called; `phone_shared` gates the phone operations.
+    phone: RefCell<Option<WebPhone<JsPhoneSink>>>,
+    phone_shared: Option<Rc<RefCell<PhoneShared>>>,
 }
 
 struct RailParts {
@@ -699,6 +740,41 @@ struct RailParts {
 }
 
 impl Session {
+    fn send_touch_frame(&self, contacts: JsValue) -> Result<JsValue, IronError> {
+        let shared = self.phone_shared.as_ref().map(|shared| *shared.borrow());
+        let contacts = if shared.is_some() {
+            parse_touch_contacts(contacts)?
+        } else {
+            Vec::new()
+        };
+        let Some(event) = admit_touch(shared.as_ref(), &contacts).map_err(anyhow::Error::msg)? else {
+            return Ok(JsValue::FALSE);
+        };
+        self.input_events_tx
+            .unbounded_send(RdpInputEvent::Touch(event))
+            .context("send touch frame")?;
+        Ok(JsValue::TRUE)
+    }
+
+    fn send_phone_message(&self, payload: JsValue) -> Result<JsValue, IronError> {
+        let shared = self.phone_shared.as_ref().map(|shared| *shared.borrow());
+        let payload = if shared.is_some() {
+            payload
+                .dyn_into::<js_sys::Uint8Array>()
+                .map_err(|_| anyhow::anyhow!("phone_send expects a Uint8Array"))?
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        if !admit_send(shared.as_ref(), &payload).map_err(anyhow::Error::msg)? {
+            return Ok(JsValue::FALSE);
+        }
+        self.input_events_tx
+            .unbounded_send(RdpInputEvent::Phone(payload))
+            .context("send phone message")?;
+        Ok(JsValue::TRUE)
+    }
+
     fn send_rail_op(&self, op: Result<RailOp, String>) -> Result<JsValue, IronError> {
         if self.rail_shared.is_none() {
             return Err(remote_app_off());
@@ -860,6 +936,7 @@ impl iron_remote_desktop::Session for Session {
             }
             None => None,
         };
+        let mut web_phone = self.phone.borrow_mut().take();
 
         // Timer interval for driving clipboard lock timeouts (5 second interval)
         let mut cleanup_interval = IntervalStream::new(5_000).fuse();
@@ -1052,6 +1129,20 @@ impl iron_remote_desktop::Session for Session {
                                 Vec::new()
                             }
                         },
+                        RdpInputEvent::Touch(event) => match active_stage.encode_rdpei_touch(event) {
+                            Some(Ok(frame)) => vec![ActiveStageOutput::ResponseFrame(frame)],
+                            Some(Err(error)) => {
+                                warn!(%error, "Touch frame dropped");
+                                Vec::new()
+                            }
+                            None => {
+                                warn!("Touch frame dropped: the input channel is not open");
+                                Vec::new()
+                            }
+                        },
+                        RdpInputEvent::Phone(payload) => phone_frame(&mut active_stage, payload)
+                            .map(|frame| vec![ActiveStageOutput::ResponseFrame(frame)])
+                            .unwrap_or_default(),
                         RdpInputEvent::TerminateSession => {
                             active_stage.graceful_shutdown()
                                 .context("graceful shutdown")?
@@ -1320,6 +1411,11 @@ impl iron_remote_desktop::Session for Session {
             {
                 rail.drain_channel_events(client);
             }
+            if let Some(phone) = web_phone.as_mut() {
+                let touch_ready = active_stage.rdpei_can_send_touch();
+                let mut channel = active_stage.get_dvc_mut::<PhoneChannelClient>();
+                phone.sync(channel.as_mut().map(|channel| channel.processor_mut()), touch_ready);
+            }
             if let (Some(batch), Some(callback)) = (damage.as_mut(), self.graphics_region_callback.as_ref()) {
                 let regions = batch.take();
                 if !regions.is_empty() {
@@ -1476,6 +1572,12 @@ impl iron_remote_desktop::Session for Session {
                 let _ = rail_resync;
                 return self.send_rail_op(Ok(RailOp::Resync));
             };
+            |touch_frame: JsValue| {
+                return self.send_touch_frame(touch_frame);
+            };
+            |phone_send: JsValue| {
+                return self.send_phone_message(phone_send);
+            };
             |rail_state: JsValue| {
                 let _ = rail_state;
                 let shared = self.rail_shared.as_ref().ok_or_else(remote_app_off)?;
@@ -1627,6 +1729,58 @@ fn get_bool_opt(obj: &js_sys::Object, key: &str) -> Result<Option<bool>, IronErr
                 .map_err(Into::into)
         })
         .transpose()
+}
+
+/// Parses the `touch_frame` operation value: `[{ id, x, y, state }]`.
+fn parse_touch_contacts(value: JsValue) -> Result<Vec<TouchInput>, IronError> {
+    let contacts = value
+        .dyn_into::<js_sys::Array>()
+        .map_err(|_| anyhow::anyhow!("touch_frame expects an array of contacts"))?;
+    contacts
+        .iter()
+        .map(|contact| {
+            let obj = into_object(contact)?;
+            Ok(TouchInput {
+                id: get_f64(&obj, "id")?,
+                x: get_f64(&obj, "x")?,
+                y: get_f64(&obj, "y")?,
+                state: get_string(&obj, "state")?,
+            })
+        })
+        .collect()
+}
+
+fn get_f64(obj: &js_sys::Object, key: &str) -> Result<f64, IronError> {
+    let val = js_sys::Reflect::get(obj, &JsValue::from_str(key))
+        .map_err(|e| anyhow::anyhow!("get property `{key}`: {e:?}"))?;
+    val.as_f64()
+        .with_context(|| format!("invalid type for property `{key}`"))
+        .map_err(Into::into)
+}
+
+/// Encodes an `AKTPHONE` message on the open channel; a closed channel drops it.
+fn phone_frame(active_stage: &mut ActiveStage, payload: Vec<u8>) -> Option<Vec<u8>> {
+    let Some(channel_id) = active_stage
+        .get_dvc::<PhoneChannelClient>()
+        .map(|channel| channel.channel_id())
+    else {
+        warn!("Phone message dropped: the AKTPHONE channel is not open");
+        return None;
+    };
+    let result = encode_phone_message(channel_id, payload)
+        .map_err(|error| error.to_string())
+        .and_then(|messages| {
+            active_stage
+                .encode_dvc_messages(messages)
+                .map_err(|error| error.to_string())
+        });
+    match result {
+        Ok(frame) => Some(frame),
+        Err(error) => {
+            warn!(%error, "Phone message dropped");
+            None
+        }
+    }
 }
 
 fn remote_app_off() -> IronError {
@@ -1954,6 +2108,8 @@ struct ConnectParams {
     use_display_control: bool,
     /// Attached for RemoteApp sessions only.
     rail_client: Option<RailClient>,
+    /// Attaches RDPEI and `AKTPHONE` for phone sessions.
+    phone: bool,
 }
 
 fn default_printer_driver_name() -> String {
@@ -2005,6 +2161,7 @@ async fn connect(
         computer_name,
         use_display_control,
         rail_client,
+        phone,
     }: ConnectParams,
 ) -> Result<(connector::ConnectionResult, WebSocket), IronError> {
     let mut framed = ironrdp_futures::LocalFuturesFramed::new(ws);
@@ -2036,10 +2193,17 @@ async fn connect(
         connector.attach_static_channel(rail_client);
     }
 
-    if use_display_control {
-        connector.attach_static_channel(
-            DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
-        );
+    if use_display_control || phone {
+        let mut drdynvc = DrdynvcClient::new();
+        if use_display_control {
+            drdynvc = drdynvc.with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+        }
+        if phone {
+            drdynvc = drdynvc
+                .with_dynamic_channel(RdpeiClient::default())
+                .with_dynamic_channel(PhoneChannelClient::default());
+        }
+        connector.attach_static_channel(drdynvc);
     }
 
     let kerberos_config = url::Url::parse(kdc_proxy_url.unwrap_or_default().as_str())

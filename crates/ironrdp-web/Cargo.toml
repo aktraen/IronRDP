@@ -37,6 +37,7 @@ ironrdp = { path = "../ironrdp", features = [
     "svc",
     "displaycontrol",
     "pdu",
+    "rdpei",
 ] }
 ironrdp-core.path = "../ironrdp-core"
 ironrdp-cliprdr-format.path = "../ironrdp-cliprdr-format"

@@ -21,6 +21,7 @@ mod error;
 mod image;
 mod input;
 mod network_client;
+mod phone;
 mod printer;
 mod rail;
 mod rdp_file;
