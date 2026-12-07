@@ -11,6 +11,7 @@ use ironrdp_dvc::{DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::PduResult;
 use ironrdp_pdu::rdp::capability_sets::{BitmapCodecs, Codec, CodecProperty, RemoteFxContainer};
 use ironrdp_server::{DvcServerFactory, DvcServerHandle, RdpServer, ServerEvent, ServerEventSender};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Notify, mpsc};
 use tracing::{info, warn};
 
@@ -221,11 +222,14 @@ impl Core {
                     warn!(%error, "rotate");
                 }
             }
-            ClientMessage::ClipboardSet { text } => {
+            ClientMessage::ClipboardSet { text, .. } => {
+                let text = text.unwrap_or_default();
                 self.clipboard = Some(text.clone());
                 self.helper.send(&ToHelper::ClipboardSet { text });
             }
-            ClientMessage::Text { text } => self.helper.send(&ToHelper::Text { text }),
+            ClientMessage::Text { text, .. } => self.helper.send(&ToHelper::Text {
+                text: text.unwrap_or_default(),
+            }),
             ClientMessage::ProxyCheck => {
                 self.proxy_check.notify_one();
                 let state = self
@@ -418,12 +422,12 @@ pub async fn serve() -> anyhow::Result<()> {
         channel: Some(server.dvc_handle(CHANNEL_NAME)),
         connected: false,
         helper,
-        input,
+        input: input.clone(),
         upload: None,
         last_progress: 0,
         clipboard: None,
         proxy_check,
-        events: core_tx,
+        events: core_tx.clone(),
     };
     tokio::spawn(async move {
         while let Some(event) = core_rx.recv().await {
@@ -431,10 +435,104 @@ pub async fn serve() -> anyhow::Result<()> {
         }
     });
 
+    let listener = listen().context("listen on 3389")?;
     status
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .listening = true;
     info!(port = RDP_PORT, "phone ready: serving RDP");
-    server.run().await.context("RDP server")
+    serve_sessions(&mut server, listener, &input, &core_tx).await
+}
+
+fn listen() -> anyhow::Result<TcpListener> {
+    let socket = TcpSocket::new_v4().context("socket")?;
+    socket.set_reuseaddr(true).context("SO_REUSEADDR")?;
+    socket
+        .bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, RDP_PORT)))
+        .context("bind")?;
+    socket.listen(16).context("listen")
+}
+
+/// TCP keepalive: a peer that vanished without a FIN is dropped after about a minute.
+fn set_keepalive(stream: &TcpStream) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    let fd = stream.as_raw_fd();
+    let options: [(libc::c_int, libc::c_int, libc::c_int); 4] = [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 30),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
+    ];
+    for (level, name, value) in options {
+        // SAFETY: `fd` is an open socket owned by `stream`; `value` lives across the call and its size is passed.
+        let ret = unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                name,
+                core::ptr::from_ref(&value).cast::<libc::c_void>(),
+                libc::socklen_t::try_from(size_of::<libc::c_int>()).unwrap_or(4),
+            )
+        };
+        if ret != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// One RDP session at a time, newest wins: a new connection ends the current one.
+async fn serve_sessions(
+    server: &mut RdpServer,
+    listener: TcpListener,
+    input: &std::sync::mpsc::Sender<InputCommand>,
+    core: &mpsc::UnboundedSender<CoreEvent>,
+) -> anyhow::Result<()> {
+    let (conn_tx, mut conn_rx) = mpsc::unbounded_channel::<(TcpStream, SocketAddr)>();
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, peer)) => {
+                    if let Err(error) = stream.set_nodelay(true) {
+                        warn!(%peer, %error, "TCP_NODELAY");
+                    }
+                    if let Err(error) = set_keepalive(&stream) {
+                        warn!(%peer, %error, "TCP keepalive");
+                    }
+                    if conn_tx.send((stream, peer)).is_err() {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    warn!(%error, "accept");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    });
+    let mut next = conn_rx.recv().await;
+    while let Some((stream, peer)) = next.take() {
+        info!(%peer, "RDP session");
+        let newer = tokio::select! {
+            result = server.run_connection(stream) => {
+                match result {
+                    Ok(()) => info!(%peer, "RDP session ended"),
+                    Err(error) => warn!(%peer, ?error, "RDP session failed"),
+                }
+                None
+            }
+            Some(newer) = conn_rx.recv() => {
+                info!(%peer, newer = %newer.1, "a newer RDP connection replaces the session");
+                Some(newer)
+            }
+        };
+        let _ = input.send(InputCommand::ReleaseAll);
+        let _ = core.send(CoreEvent::Disconnected);
+        next = match newer {
+            Some(newer) => Some(newer),
+            None => conn_rx.recv().await,
+        };
+    }
+    anyhow::bail!("the RDP listener stopped")
 }

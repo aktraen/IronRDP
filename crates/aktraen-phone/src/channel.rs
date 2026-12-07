@@ -79,11 +79,20 @@ pub enum ClientMessage {
     Rotate {
         rotation: u8,
     },
+    /// The text is the header's `text`, else the UTF-8 body (`bytes` long when given); [`Self::parse`]
+    /// always returns it in `text`.
     ClipboardSet {
-        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<u64>,
     },
+    /// Same text rules as [`Self::ClipboardSet`].
     Text {
-        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<u64>,
     },
     ApkBegin {
         name: String,
@@ -105,18 +114,44 @@ impl ClientMessage {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let parsed: Self = serde_json::from_value(header).with_context(|| format!("bad `{kind}` message"))?;
+        let mut parsed: Self = serde_json::from_value(header).with_context(|| format!("bad `{kind}` message"))?;
         if let Self::Rotate { rotation } = parsed
             && rotation > 3
         {
             bail!("rotation {rotation} outside 0..=3");
         }
+        if let Self::ClipboardSet { text, bytes } | Self::Text { text, bytes } = &mut parsed
+            && text.is_none()
+        {
+            *text = Some(body_text(body, *bytes).with_context(|| format!("bad `{kind}` body"))?);
+            *bytes = None;
+        }
         Ok((parsed, body))
+    }
+
+    /// The text of a `clipboard_set` or `text` message after [`Self::parse`].
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::ClipboardSet { text, .. } | Self::Text { text, .. } => text.as_deref(),
+            _ => None,
+        }
     }
 
     pub fn encode(&self, body: &[u8]) -> anyhow::Result<Vec<u8>> {
         encode(self, body)
     }
+}
+
+fn body_text(body: &[u8], bytes: Option<u64>) -> anyhow::Result<String> {
+    let text = match bytes {
+        Some(n) => {
+            let n = usize::try_from(n).context("bytes")?;
+            body.get(..n)
+                .with_context(|| format!("body has {} bytes, header says {n}", body.len()))?
+        }
+        None => body,
+    };
+    Ok(core::str::from_utf8(text).context("body is not UTF-8")?.to_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -169,13 +204,15 @@ mod tests {
             (ClientMessage::Rotate { rotation: 3 }, Vec::new()),
             (
                 ClientMessage::ClipboardSet {
-                    text: "caf\u{e9} \u{20ac}".to_owned(),
+                    text: Some("caf\u{e9} \u{20ac}".to_owned()),
+                    bytes: None,
                 },
                 Vec::new(),
             ),
             (
                 ClientMessage::Text {
-                    text: "hello".to_owned(),
+                    text: Some("hello".to_owned()),
+                    bytes: None,
                 },
                 Vec::new(),
             ),
@@ -248,6 +285,39 @@ mod tests {
                 action: KeyAction::Press
             }
         );
+    }
+
+    #[test]
+    fn text_comes_from_the_body_as_the_browser_sends_it() {
+        let with_header = |raw: &[u8], body: &[u8]| {
+            let mut m = u32::try_from(raw.len()).unwrap().to_le_bytes().to_vec();
+            m.extend_from_slice(raw);
+            m.extend_from_slice(body);
+            m
+        };
+        let text = "caf\u{e9} \u{20ac} \u{1f600}";
+        let clip = with_header(
+            format!(r#"{{"type":"clipboard_set","bytes":{}}}"#, text.len()).as_bytes(),
+            text.as_bytes(),
+        );
+        let (message, _) = ClientMessage::parse(&clip).unwrap();
+        assert_eq!(
+            message,
+            ClientMessage::ClipboardSet {
+                text: Some(text.to_owned()),
+                bytes: None
+            }
+        );
+        let typed = with_header(br#"{"type":"text"}"#, b"hello");
+        assert_eq!(ClientMessage::parse(&typed).unwrap().0.text(), Some("hello"));
+        let header_wins = with_header(br#"{"type":"text","text":"hi","bytes":3}"#, b"abc");
+        assert_eq!(ClientMessage::parse(&header_wins).unwrap().0.text(), Some("hi"));
+        let short = with_header(br#"{"type":"text","bytes":9}"#, b"abc");
+        assert!(ClientMessage::parse(&short).is_err());
+        let bad = with_header(br#"{"type":"clipboard_set","bytes":2}"#, &[0xc3, 0x28]);
+        assert!(ClientMessage::parse(&bad).is_err());
+        let empty = with_header(br#"{"type":"clipboard_set","bytes":0}"#, b"");
+        assert_eq!(ClientMessage::parse(&empty).unwrap().0.text(), Some(""));
     }
 
     #[test]

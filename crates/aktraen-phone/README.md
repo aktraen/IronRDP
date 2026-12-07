@@ -15,7 +15,9 @@ x86_64, run in a KVM lab VM). Linux/Android only; built as one static `x86_64-un
   settings once (lock screen off, stay awake, captive portal off, IME with a hard keyboard, auto-rotate off,
   density 320, default home), makes a self-signed TLS identity, creates the uinput touchscreen
   (`aktraen-touch`) and keyboard (`aktraen-keys`), then listens for RDP on 3389: TLS, any credentials,
-  RemoteFX, MS-RDPEI touch, and the `AKTPHONE` dynamic channel.
+  RemoteFX, MS-RDPEI touch, and the `AKTPHONE` dynamic channel. One session at a time: a new connection
+  ends the current one (newest wins); TCP keepalive drops a peer that vanished. The hostname from the
+  saved `cidata` document is applied on every boot (`net.hostname`, global `device_name`).
 - `aktraen-phone selftest` — prints `AKTPHONE CAPTURE=… TOUCH=… KEYS=… HELPER=… TRUST=… ADB=…` and exits
   non-zero unless all are `ok`. The running daemon performs the checks; this command (root or shell) asks it.
 - `aktraen-phone send '<json>'` — hands one `AKTPHONE` client message (header only) to the daemon, as if the
@@ -34,9 +36,10 @@ The format (`u32` LE header length, JSON header with `type`, raw body) is docume
 `web-client/iron-remote-desktop-rdp/src/phone.ts`.
 
 - Browser → phone: `key {name: back|home|recents|volume_up|volume_down, action: press|down|up}`,
-  `rotate {rotation}`, `clipboard_set {text}`, `text {text}`, `apk_begin {name, size, sha256}`,
-  `apk_chunk` (body), `apk_end`, `proxy_check`.
-- Phone → browser: `state {booted, rotation, release, sdk, proxy: {mode, linked, kind, trusted}}`,
+  `rotate {rotation}`, `clipboard_set {text}` or `{bytes}` + UTF-8 body, `text` (same), `apk_begin {name,
+  size, sha256}`, `apk_chunk` (body), `apk_end`, `proxy_check` (answered with `state`).
+- Phone → browser: `state {booted, rotation, release, sdk, proxy: {mode, linked, kind, trusted}}` (on open
+  and on every change),
   `clipboard {text}`, `apk_progress {received, size}`, `apk_result {ok, message}`.
 
 ## Proxy (auto mode)

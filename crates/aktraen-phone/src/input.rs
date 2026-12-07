@@ -45,7 +45,10 @@ fn run(mut devices: InputDevices, width: u16, height: u16, rx: &mpsc::Receiver<I
     while let Ok(command) = rx.recv() {
         let result = match command {
             InputCommand::Touch(contacts) => devices.touch.write(&touch.apply(&contacts)),
-            InputCommand::ReleaseAll => devices.touch.write(&touch.release_all()),
+            InputCommand::ReleaseAll => {
+                mouse = MouseFinger::new(width, height);
+                devices.touch.write(&touch.release_all())
+            }
             InputCommand::Mouse(input) => match mouse.map(input) {
                 MouseAction::Frames(frames) => {
                     let gesture = frames.len() > 1;
