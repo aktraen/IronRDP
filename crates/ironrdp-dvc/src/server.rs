@@ -184,6 +184,14 @@ impl DrdynvcServer {
         self.type_id_to_channel_id.get(&TypeId::of::<T>()).copied()
     }
 
+    /// Returns the ID of the first registered dynamic channel named `name`.
+    pub fn get_channel_id_by_name(&self, name: &str) -> Option<u32> {
+        self.dynamic_channels
+            .into_iter()
+            .find(|(_, channel)| channel.processor.channel_name() == name)
+            .map(|(id, _)| *id)
+    }
+
     /// Returns `true` if the DVC channel with the given ID has completed
     /// its creation handshake and is in the `Opened` state.
     pub fn is_channel_opened(&self, channel_id: u32) -> bool {
@@ -531,6 +539,18 @@ mod tests {
     }
 
     impl DvcServerProcessor for TestDvc {}
+
+    #[test]
+    fn channel_id_by_name_finds_registered_channels() {
+        let server = DrdynvcServer::new().with_dynamic_channel(TestDvc);
+
+        assert_eq!(
+            server.get_channel_id_by_name("test"),
+            server.get_channel_id_by_type::<TestDvc>()
+        );
+        assert!(server.get_channel_id_by_name("test").is_some());
+        assert_eq!(server.get_channel_id_by_name("missing"), None);
+    }
 
     #[test]
     fn soft_sync_rejects_tunnel_data_until_the_client_responds() {

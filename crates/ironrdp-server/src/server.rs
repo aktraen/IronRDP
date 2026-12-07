@@ -51,6 +51,7 @@ use tracing::{debug, error, trace, warn};
 use crate::autodetect::{AutoDetectManager, AutoDetectOutcome, RttSnapshot};
 use crate::clipboard::CliprdrServerFactory;
 use crate::display::{DisplayUpdate, RdpServerDisplay};
+use crate::dvc::{BoxedDvcServer, DvcServerFactory, DvcServerHandle, DvcServerMessage, RawDvcPayload};
 use crate::echo::{EchoDvcBridge, EchoServerHandle, EchoServerMessage, build_echo_request};
 use crate::encoder::{UpdateEncoder, UpdateEncoderCodecs};
 use crate::error::{ServerError, ServerErrorExt as _, ServerErrorKind, ServerResult};
@@ -599,6 +600,7 @@ pub struct RdpServer {
     cliprdr_factory: Option<Box<dyn CliprdrServerFactory>>,
     rdpei_factory: Option<Box<dyn RdpeiServerFactory>>,
     rdpdr_factory: Option<Box<dyn RdpdrServerFactory>>,
+    dvc_factories: Vec<Box<dyn DvcServerFactory>>,
     echo_handle: EchoServerHandle,
     #[cfg(feature = "egfx")]
     gfx_factory: Option<Box<dyn GfxServerFactory>>,
@@ -735,6 +737,8 @@ pub enum ServerEvent {
     Rdpsnd(RdpsndServerMessage),
     Rdpdr(RdpdrServerMessage),
     Echo(EchoServerMessage),
+    /// Push data on an application-defined dynamic channel. See [`DvcServerHandle`].
+    Dvc(DvcServerMessage),
     SetCredentials(Credentials),
     /// Replace or clear the Server Auto-Reconnect Cookie.
     SetAutoReconnectCookie(Option<rdp::session_info::ServerAutoReconnect>),
@@ -765,6 +769,7 @@ impl fmt::Debug for ServerEvent {
             Self::Rdpsnd(..) => f.write_str("Rdpsnd(..)"),
             Self::Rdpdr(..) => f.write_str("Rdpdr(..)"),
             Self::Echo(..) => f.write_str("Echo(..)"),
+            Self::Dvc(..) => f.write_str("Dvc(..)"),
             Self::SetCredentials(..) => f.write_str("SetCredentials(..)"),
             Self::SetAutoReconnectCookie(Some(..)) => f.write_str("SetAutoReconnectCookie(Some(..))"),
             Self::SetAutoReconnectCookie(None) => f.write_str("SetAutoReconnectCookie(None)"),
@@ -809,6 +814,7 @@ impl RdpServer {
         mut cliprdr_factory: Option<Box<dyn CliprdrServerFactory>>,
         mut rdpei_factory: Option<Box<dyn RdpeiServerFactory>>,
         mut rdpdr_factory: Option<Box<dyn RdpdrServerFactory>>,
+        mut dvc_factories: Vec<Box<dyn DvcServerFactory>>,
         connection_handler: Option<Box<dyn ConnectionHandler>>,
         #[cfg(feature = "egfx")] mut gfx_factory: Option<Box<dyn GfxServerFactory>>,
         display_suppressed: Option<Arc<AtomicBool>>,
@@ -830,6 +836,9 @@ impl RdpServer {
         if let Some(rdpdr) = rdpdr_factory.as_mut() {
             rdpdr.set_sender(ev_sender.clone());
         }
+        for factory in &mut dvc_factories {
+            factory.set_sender(ev_sender.clone());
+        }
         #[cfg(feature = "egfx")]
         if let Some(gfx) = gfx_factory.as_mut() {
             gfx.set_sender(ev_sender.clone());
@@ -845,6 +854,7 @@ impl RdpServer {
             cliprdr_factory,
             rdpei_factory,
             rdpdr_factory,
+            dvc_factories,
             echo_handle: EchoServerHandle::new(ev_sender.clone()),
             #[cfg(feature = "egfx")]
             gfx_factory,
@@ -1184,6 +1194,12 @@ impl RdpServer {
         &self.echo_handle
     }
 
+    /// Returns a handle that pushes unsolicited messages on the application-defined dynamic
+    /// channel named `channel_name`, registered on the builder with `with_dvc_factory`.
+    pub fn dvc_handle(&self, channel_name: impl Into<String>) -> DvcServerHandle {
+        DvcServerHandle::new(self.ev_sender.clone(), channel_name)
+    }
+
     /// Enable protocol-level auto-detect ([MS-RDPBCGR 2.2.14]).
     ///
     /// Auto-detect uses lightweight Share Data PDUs on the IO channel,
@@ -1264,6 +1280,10 @@ impl RdpServer {
         } else {
             dvc
         };
+
+        let dvc = self.dvc_factories.iter().fold(dvc, |dvc, factory| {
+            dvc.with_dynamic_channel(BoxedDvcServer(factory.build_dvc_processor()))
+        });
 
         #[cfg(feature = "egfx")]
         let dvc = {
@@ -1949,6 +1969,37 @@ impl RdpServer {
                             .map_err(|e| ServerError::io("write_all", e))?;
                     }
                 },
+                ServerEvent::Dvc(DvcServerMessage::Send { channel_name, payload }) => {
+                    let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>() else {
+                        warn!(%channel_name, "No drdynvc channel, dropping dynamic channel message");
+                        continue;
+                    };
+
+                    let Some(channel_id) = drdynvc.get_channel_id_by_name(&channel_name) else {
+                        warn!(%channel_name, "No such dynamic channel, dropping message");
+                        continue;
+                    };
+
+                    if !drdynvc.is_channel_opened(channel_id) {
+                        warn!(%channel_name, "Dynamic channel not yet opened, dropping message");
+                        continue;
+                    }
+
+                    let message: dvc::DvcMessage = Box::new(RawDvcPayload(payload));
+                    let messages = dvc::encode_dvc_messages(channel_id, vec![message], ChannelFlags::SHOW_PROTOCOL)
+                        .map_err(ServerError::encode)?;
+
+                    let drdynvc_channel_id = self
+                        .get_channel_id_by_type::<dvc::DrdynvcServer>()
+                        .ok_or_else(|| ServerError::channel("DRDYNVC channel not found"))?;
+
+                    let data = server_encode_svc_messages(messages, drdynvc_channel_id, user_channel_id)
+                        .map_err(ServerError::encode)?;
+                    writer
+                        .write_all(&data)
+                        .await
+                        .map_err(|e| ServerError::io("write_all", e))?;
+                }
                 #[cfg(feature = "usb")]
                 ServerEvent::Usb(msg) => match msg {
                     UrbdrcServerMessage::AddChan => {

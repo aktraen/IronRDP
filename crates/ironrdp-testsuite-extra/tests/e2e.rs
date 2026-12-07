@@ -909,6 +909,35 @@ async fn client_server_with_connector<F, Fut, C>(
     Fut: Future<Output = (ActiveStage, Framed<TokioStream<TlsStream<TcpStream>>>)>,
     C: FnOnce(connector::ClientConnector) -> connector::ClientConnector + 'static,
 {
+    client_server_with_channels(
+        client_config,
+        static_channel_factories,
+        Vec::new(),
+        connector_factory,
+        clientfn,
+    )
+    .await;
+}
+
+/// Runs `clientfn` against a test server that also registers `dvc_factories`.
+pub(super) async fn client_server_with_channels<F, Fut, C>(
+    client_config: connector::Config,
+    static_channel_factories: Vec<Box<dyn StaticChannelFactory>>,
+    dvc_factories: Vec<Box<dyn server::DvcServerFactory>>,
+    connector_factory: C,
+    clientfn: F,
+) where
+    F: FnOnce(
+            ActiveStage,
+            connector::connection_activation::ConnectionActivationFactory,
+            Framed<TokioStream<TlsStream<TcpStream>>>,
+            UnboundedSender<DisplayUpdate>,
+            server::EchoServerHandle,
+        ) -> Fut
+        + 'static,
+    Fut: Future<Output = (ActiveStage, Framed<TokioStream<TlsStream<TcpStream>>>)>,
+    C: FnOnce(connector::ClientConnector) -> connector::ClientConnector + 'static,
+{
     // FIXME(@CBenoit): If this is really necessary, we may consider a non-global way of registering the subscriber; otherwise it’s unnecessary to register that.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -929,6 +958,9 @@ async fn client_server_with_connector<F, Fut, C>(
         });
     for factory in static_channel_factories {
         server_builder = server_builder.with_static_channel_factory(factory);
+    }
+    for factory in dvc_factories {
+        server_builder = server_builder.with_dvc_factory(factory);
     }
     let mut server = server_builder.build();
     server.set_credentials(Some(server::Credentials {

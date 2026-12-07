@@ -5,6 +5,7 @@ mod agent;
 mod async_framed;
 mod capture_helpers;
 mod client;
+mod custom_dvc;
 mod dvc_pipe_proxy;
 mod e2e;
 mod gateway_detect;

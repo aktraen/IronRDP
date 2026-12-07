@@ -1,6 +1,7 @@
 mod acceptor;
 mod autodetect;
 mod credential_validator;
+mod dvc;
 mod fast_path;
 mod finalize_timeout;
 mod rdpdr;
