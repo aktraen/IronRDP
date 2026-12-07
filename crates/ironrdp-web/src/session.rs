@@ -35,7 +35,8 @@ use ironrdp::session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason, WindowOrderErrorPolicy,
 };
 use ironrdp_core::WriteBuf;
-use ironrdp_futures::{FramedWrite, single_sequence_step_read};
+use ironrdp_futures::bytes::BytesMut;
+use ironrdp_futures::{FramedWrite, LocalFuturesFramed, single_sequence_step_read};
 use ironrdp_pdu::PduResult;
 use ironrdp_rail::client::{RailClient, RailSvcMessages};
 use ironrdp_svc::SvcMessage;
@@ -592,7 +593,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 
         let use_display_control = self.0.borrow().use_display_control;
 
-        let (connection_result, ws) = connect(ConnectParams {
+        let (connection_result, framed) = connect(ConnectParams {
             ws,
             config,
             proxy_auth_token: auth_token,
@@ -614,7 +615,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 
         info!("Connected!");
 
-        let (rdp_reader, rdp_writer) = futures_util::AsyncReadExt::split(ws);
+        let (rdp_reader, rdp_writer) = split_connected(framed);
 
         let (writer_tx, writer_rx) = mpsc::unbounded();
 
@@ -716,7 +717,7 @@ pub(crate) struct Session {
     // Consumed when `run` is called
     input_events_rx: RefCell<Option<mpsc::UnboundedReceiver<RdpInputEvent>>>,
     connection_result: RefCell<Option<connector::ConnectionResult>>,
-    rdp_reader: RefCell<Option<ReadHalf<WebSocket>>>,
+    rdp_reader: RefCell<Option<SessionReader<WebSocket>>>,
     clipboard: RefCell<Option<Option<WasmClipboard>>>,
     printer: RefCell<Option<Option<WasmPrinter>>>,
 
@@ -867,7 +868,7 @@ impl iron_remote_desktop::Session for Session {
         let mut clipboard = self.clipboard.borrow_mut().take().expect("run called only once");
         let mut wasm_printer = self.printer.borrow_mut().take().expect("run called only once");
 
-        let mut framed = ironrdp_futures::LocalFuturesFramed::new(rdp_reader);
+        let mut framed = rdp_reader.into_framed();
 
         debug!("Initialize canvas");
 
@@ -2163,8 +2164,8 @@ async fn connect(
         rail_client,
         phone,
     }: ConnectParams,
-) -> Result<(connector::ConnectionResult, WebSocket), IronError> {
-    let mut framed = ironrdp_futures::LocalFuturesFramed::new(ws);
+) -> Result<(connector::ConnectionResult, LocalFuturesFramed<WebSocket>), IronError> {
+    let mut framed = LocalFuturesFramed::new(ws);
 
     // In web browser environments, we do not have an easy access to the local address of the socket.
     let dummy_client_addr = core::net::SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 33899));
@@ -2243,9 +2244,32 @@ async fn connect(
     )
     .await?;
 
-    let ws = framed.into_inner_no_leftover();
+    Ok((connection_result, framed))
+}
 
-    Ok((connection_result, ws))
+/// The read side of an established connection: the stream half and the bytes
+/// already buffered past the last connection PDU, which belong to the active session.
+struct SessionReader<S> {
+    stream: ReadHalf<S>,
+    leftover: BytesMut,
+}
+
+impl<S: futures_util::AsyncRead + Unpin> SessionReader<S> {
+    fn into_framed(self) -> LocalFuturesFramed<ReadHalf<S>> {
+        LocalFuturesFramed::new_with_leftover(self.stream, self.leftover)
+    }
+}
+
+/// Splits the connected transport into the session reader and the writer half,
+/// keeping any bytes already read past the last connection PDU (for example a
+/// DRDYNVC capabilities request delivered in the same WebSocket message).
+fn split_connected<S>(framed: LocalFuturesFramed<S>) -> (SessionReader<S>, WriteHalf<S>)
+where
+    S: futures_util::AsyncRead + futures_util::AsyncWrite,
+{
+    let (stream, leftover) = framed.into_inner();
+    let (stream, writer) = futures_util::AsyncReadExt::split(stream);
+    (SessionReader { stream, leftover }, writer)
 }
 
 struct RDCleanPathConnectParams {
@@ -2868,5 +2892,92 @@ mod tests {
             }
             _ => panic!("Expected correct flags conversion"),
         }
+    }
+
+    const USER_CHANNEL_ID: u16 = 1007;
+    const IO_CHANNEL_ID: u16 = 1003;
+    const DRDYNVC_CHANNEL_ID: u16 = 1004;
+
+    fn server_font_map_frame() -> Vec<u8> {
+        use ironrdp_pdu::rdp::headers::{
+            CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu, StreamPriority,
+        };
+
+        let share_control = ShareControlHeader {
+            share_id: 0,
+            pdu_source: IO_CHANNEL_ID,
+            share_control_pdu: ShareControlPdu::Data(ShareDataHeader {
+                share_data_pdu: ShareDataPdu::FontMap(ironrdp_pdu::rdp::finalization_messages::FontPdu::default()),
+                stream_priority: StreamPriority::Undefined,
+                compression_flags: CompressionFlags::empty(),
+                compression_type: ironrdp_pdu::rdp::client_info::CompressionType::K8,
+            }),
+        };
+        let pdu = ironrdp_pdu::mcs::SendDataIndication {
+            initiator_id: USER_CHANNEL_ID,
+            channel_id: IO_CHANNEL_ID,
+            user_data: Cow::Owned(ironrdp_core::encode_vec(&share_control).unwrap()),
+        };
+        ironrdp_core::encode_vec(&ironrdp_pdu::x224::X224(pdu)).unwrap()
+    }
+
+    fn server_drdynvc_capabilities_frame() -> Vec<u8> {
+        let mut drdynvc = ironrdp_svc::StaticVirtualChannel::new(ironrdp::dvc::DrdynvcServer::new());
+        let messages = drdynvc.start().unwrap();
+        ironrdp_svc::server_encode_svc_messages(messages, DRDYNVC_CHANNEL_ID, USER_CHANNEL_ID).unwrap()
+    }
+
+    #[test]
+    fn bytes_buffered_after_the_last_connection_pdu_reach_the_session() {
+        let font_map = server_font_map_frame();
+        let caps_request = server_drdynvc_capabilities_frame();
+        let mut one_message = font_map.clone();
+        one_message.extend_from_slice(&caps_request);
+
+        let mut connection_framed = LocalFuturesFramed::new(futures_util::io::Cursor::new(one_message));
+        let (_, last_connection_pdu) = connection_framed
+            .read_pdu()
+            .now_or_never()
+            .expect("cursor reads complete immediately")
+            .unwrap();
+        assert_eq!(last_connection_pdu.as_ref(), font_map.as_slice());
+        assert_eq!(connection_framed.peek(), caps_request.as_slice());
+
+        let (rdp_reader, _rdp_writer) = split_connected(connection_framed);
+        let mut session_framed = rdp_reader.into_framed();
+        let (_, frame) = session_framed
+            .read_pdu()
+            .now_or_never()
+            .expect("cursor reads complete immediately")
+            .unwrap();
+        assert_eq!(frame.as_ref(), caps_request.as_slice());
+
+        let indication = ironrdp_pdu::mcs::decode_send_data_indication(&frame).unwrap();
+        assert_eq!(indication.channel_id, DRDYNVC_CHANNEL_ID);
+        let mut drdynvc = ironrdp_svc::StaticVirtualChannel::new(DrdynvcClient::new());
+        let responses = drdynvc.process(indication.user_data).unwrap();
+        assert_eq!(responses.len(), 1, "the DVC client answers the capabilities request");
+    }
+
+    #[test]
+    fn the_session_reader_stream_alone_holds_none_of_the_buffered_bytes() {
+        let mut one_message = server_font_map_frame();
+        one_message.extend_from_slice(&server_drdynvc_capabilities_frame());
+
+        let mut connection_framed = LocalFuturesFramed::new(futures_util::io::Cursor::new(one_message));
+        connection_framed
+            .read_pdu()
+            .now_or_never()
+            .expect("cursor reads complete immediately")
+            .unwrap();
+
+        let (rdp_reader, _rdp_writer) = split_connected(connection_framed);
+        let mut without_leftover = LocalFuturesFramed::new(rdp_reader.stream);
+        let error = without_leftover
+            .read_pdu()
+            .now_or_never()
+            .expect("cursor reads complete immediately")
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }
