@@ -1,0 +1,20 @@
+# Installed as /system/etc/init/aktraen-phone.rc, with /system/bin/aktraen-phone (0755) and
+# /system/framework/aktraen-phone-helper.jar (0644), all labelled u:object_r:system_file:s0.
+# SELinux runs permissive (androidboot.selinux=permissive), so the shell domain is enough.
+
+on post-fs-data
+    mkdir /data/aktraen 0700 root root
+    exec u:r:shell:s0 root root -- /system/bin/aktraen-phone trust-mount
+
+service aktraen-phone /system/bin/aktraen-phone serve
+    class main
+    user root
+    group root shell input graphics log inet
+    seclabel u:r:shell:s0
+
+service aktraen-phone-helper /system/bin/app_process /system/bin com.aktraen.phone.Helper
+    class main
+    user shell
+    group shell input log
+    seclabel u:r:shell:s0
+    setenv CLASSPATH /system/framework/aktraen-phone-helper.jar

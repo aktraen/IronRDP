@@ -214,6 +214,12 @@ server handling, retained framebuffer, input and screenshot handling, session lo
 endpoint management, and durable NOW operations. Its RPC schema and transport dependency is
 [`ironrdp-rpc`](./crates/ironrdp-rpc); it is not published.
 
+#### [`crates/aktraen-phone`](./crates/aktraen-phone)
+
+Aktraen fork only, not published. The Android phone daemon: an `ironrdp-server` over the framebuffer
+with uinput touch (MS-RDPEI) and keys, the `AKTPHONE` dynamic channel, and the system trust store
+steps; its Java side lives in [`android-helper`](./android-helper).
+
 #### [`crates/ironrdp-web`](./crates/ironrdp-web)
 
 WebAssembly high-level bindings targeting web browsers.
