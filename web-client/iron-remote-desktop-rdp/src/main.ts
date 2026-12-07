@@ -100,6 +100,18 @@ export type {
     RailExecuteOptions,
 } from './rail';
 
+// --- Phone (RDPEI touch + AKTPHONE) ---
+
+export {
+    phoneSession,
+    phoneMessageCallback,
+    touchFrame,
+    phoneSend,
+    MAX_TOUCH_CONTACTS,
+    MAX_PHONE_MESSAGE_SIZE,
+} from './phone';
+export type { TouchContact, TouchState } from './phone';
+
 // --- File transfer (RDP-specific) ---
 
 export { RdpFileTransferProvider } from './RdpFileTransferProvider';
